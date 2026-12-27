@@ -6,7 +6,7 @@ use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription, Task, WeakEntity,
-    Window, rems,
+    Window,
 };
 use itertools::Itertools;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
@@ -26,6 +26,7 @@ pub use zed_actions::{Rerun, Spawn};
 pub struct TasksModalDelegate {
     task_store: Entity<TaskStore>,
     candidates: Option<Vec<(TaskSourceKind, ResolvedTask)>>,
+    match_candidates: Arc<Vec<StringMatchCandidate>>,
     task_overrides: Option<TaskOverrides>,
     last_used_candidate_index: Option<usize>,
     divider_index: Option<usize>,
@@ -63,6 +64,7 @@ impl TasksModalDelegate {
             task_store,
             workspace,
             candidates: None,
+            match_candidates: Default::default(),
             matches: Vec::new(),
             last_used_candidate_index: None,
             divider_index: None,
@@ -114,6 +116,7 @@ impl TasksModalDelegate {
         // it doesn't make sense to requery the inventory for new candidates, as that's potentially costly and more often than not it should just return back
         // the original list without a removed entry.
         candidates.remove(ix);
+        self.match_candidates = string_match_candidates(candidates);
         if let Some(inventory) = self.task_store.read(cx).task_inventory().cloned() {
             inventory.update(cx, |inventory, _| {
                 inventory.delete_previously_used(&task.id);
@@ -148,7 +151,7 @@ impl TasksModal {
                 window,
                 cx,
             )
-            .modal(is_modal)
+            .when(!is_modal, |picker| picker.embedded())
         });
         let mut _subscriptions = [
             cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
@@ -196,9 +199,9 @@ impl TasksModal {
         self.picker.update(cx, |picker, cx| {
             picker.delegate.task_contexts = task_contexts;
             picker.delegate.last_used_candidate_index = last_used_candidate_index;
+            picker.delegate.match_candidates = string_match_candidates(&new_candidates);
             picker.delegate.candidates = Some(new_candidates);
             picker.refresh(window, cx);
-            cx.notify();
         })
     }
 }
@@ -211,7 +214,6 @@ impl Render for TasksModal {
     ) -> impl gpui::prelude::IntoElement {
         v_flex()
             .key_context("TasksModal")
-            .w(rems(34.))
             .child(self.picker.clone())
     }
 }
@@ -236,6 +238,10 @@ const MAX_TAGS_LINE_LEN: usize = 30;
 
 impl PickerDelegate for TasksModalDelegate {
     type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "tasks modal"
+    }
 
     fn match_count(&self) -> usize {
         self.matches.len()
@@ -265,7 +271,7 @@ impl PickerDelegate for TasksModalDelegate {
         cx: &mut Context<picker::Picker<Self>>,
     ) -> Task<()> {
         let candidates = match &self.candidates {
-            Some(candidates) => Task::ready(string_match_candidates(candidates)),
+            Some(_) => Task::ready(self.match_candidates.clone()),
             None => {
                 if let Some(task_inventory) = self.task_store.read(cx).task_inventory().cloned() {
                     let task_list = task_inventory.update(cx, |this, cx| {
@@ -298,7 +304,7 @@ impl PickerDelegate for TasksModalDelegate {
                                 .unwrap_or(false);
                             (lsp_tasks, prefer_lsp)
                         }) else {
-                            return Vec::new();
+                            return Default::default();
                         };
 
                         let lsp_tasks = lsp_tasks.await;
@@ -333,14 +339,15 @@ impl PickerDelegate for TasksModalDelegate {
                                     },
                                 ));
                                 let match_candidates = string_match_candidates(&new_candidates);
-                                let _ = picker.delegate.candidates.insert(new_candidates);
+                                picker.delegate.match_candidates = match_candidates.clone();
+                                picker.delegate.candidates = Some(new_candidates);
                                 match_candidates
                             })
                             .ok()
                             .unwrap_or_default()
                     })
                 } else {
-                    Task::ready(Vec::new())
+                    Task::ready(Default::default())
                 }
             }
         };
@@ -348,12 +355,12 @@ impl PickerDelegate for TasksModalDelegate {
         cx.spawn_in(window, async move |picker, cx| {
             let candidates = candidates.await;
             let matches = fuzzy::match_strings(
-                &candidates,
+                candidates,
                 &query,
                 true,
                 true,
                 1000,
-                &Default::default(),
+                Default::default(),
                 cx.background_executor().clone(),
             )
             .await;
@@ -370,7 +377,7 @@ impl PickerDelegate for TasksModalDelegate {
                         let index = delegate
                             .matches
                             .partition_point(|matching_task| matching_task.candidate_id <= index);
-                        Some(index).and_then(|index| (index != 0).then(|| index - 1))
+                        (index != 0).then(|| index - 1)
                     });
 
                     if delegate.matches.is_empty() {
@@ -672,11 +679,11 @@ impl PickerDelegate for TasksModalDelegate {
                     if (current_modifiers.alt || self.matches.is_empty()) && !self.prompt.is_empty()
                     {
                         let action = picker::ConfirmInput {
-                            secondary: current_modifiers.secondary(),
+                            secondary: current_modifiers.secondary(cx),
                         }
                         .boxed_clone();
                         this.child({
-                            let spawn_oneshot_label = if current_modifiers.secondary() {
+                            let spawn_oneshot_label = if current_modifiers.secondary(cx) {
                                 "Spawn Oneshot Without History"
                             } else {
                                 "Spawn Oneshot"
@@ -688,7 +695,7 @@ impl PickerDelegate for TasksModalDelegate {
                                     window.dispatch_action(action.boxed_clone(), cx)
                                 })
                         })
-                    } else if current_modifiers.secondary() {
+                    } else if current_modifiers.secondary(cx) {
                         this.child({
                             let label = if is_recent_selected {
                                 "Rerun Without History"
@@ -719,14 +726,18 @@ impl PickerDelegate for TasksModalDelegate {
     }
 }
 
-fn string_match_candidates<'a>(
-    candidates: impl IntoIterator<Item = &'a (TaskSourceKind, ResolvedTask)> + 'a,
-) -> Vec<StringMatchCandidate> {
-    candidates
-        .into_iter()
-        .enumerate()
-        .map(|(index, (_, candidate))| StringMatchCandidate::new(index, candidate.display_label()))
-        .collect()
+fn string_match_candidates(
+    candidates: &[(TaskSourceKind, ResolvedTask)],
+) -> Arc<Vec<StringMatchCandidate>> {
+    Arc::new(
+        candidates
+            .iter()
+            .enumerate()
+            .map(|(index, (_, candidate))| {
+                StringMatchCandidate::new(index, candidate.display_label())
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1049,10 +1060,11 @@ mod tests {
             Language::new(
                 LanguageConfig {
                     name: "Test".into(),
-                    matcher: LanguageMatcher {
-                        path_suffixes: vec!["test".to_string()],
+                    matcher: (LanguageMatcher {
+                        path_suffixes: vec!["test".into()],
                         ..LanguageMatcher::default()
-                    },
+                    })
+                    .into(),
                     ..LanguageConfig::default()
                 },
                 None,
@@ -1131,10 +1143,11 @@ mod tests {
                 Language::new(
                     LanguageConfig {
                         name: "TypeScript".into(),
-                        matcher: LanguageMatcher {
-                            path_suffixes: vec!["ts".to_string()],
+                        matcher: (LanguageMatcher {
+                            path_suffixes: vec!["ts".into()],
                             ..LanguageMatcher::default()
-                        },
+                        })
+                        .into(),
                         ..LanguageConfig::default()
                     },
                     None,
@@ -1163,10 +1176,11 @@ mod tests {
                 Language::new(
                     LanguageConfig {
                         name: "Rust".into(),
-                        matcher: LanguageMatcher {
-                            path_suffixes: vec!["rs".to_string()],
+                        matcher: (LanguageMatcher {
+                            path_suffixes: vec!["rs".into()],
                             ..LanguageMatcher::default()
-                        },
+                        })
+                        .into(),
                         ..LanguageConfig::default()
                     },
                     None,

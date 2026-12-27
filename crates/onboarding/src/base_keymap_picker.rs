@@ -68,12 +68,13 @@ impl BaseKeymapSelector {
 
 impl Render for BaseKeymapSelector {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().w(rems(34.)).child(self.picker.clone())
+        v_flex().child(self.picker.clone())
     }
 }
 
 pub struct BaseKeymapSelectorDelegate {
     selector: WeakEntity<BaseKeymapSelector>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<StringMatch>,
     selected_index: usize,
     fs: Arc<dyn Fs>,
@@ -90,8 +91,15 @@ impl BaseKeymapSelectorDelegate {
             .iter()
             .position(|(_, value)| value == base)
             .unwrap_or(0);
+        let candidates = Arc::new(
+            BaseKeymap::names()
+                .enumerate()
+                .map(|(id, name)| StringMatchCandidate::new(id, name))
+                .collect(),
+        );
         Self {
             selector,
+            candidates,
             matches: Vec::new(),
             selected_index,
             fs,
@@ -101,6 +109,10 @@ impl BaseKeymapSelectorDelegate {
 
 impl PickerDelegate for BaseKeymapSelectorDelegate {
     type ListItem = ui::ListItem;
+
+    fn name() -> &'static str {
+        "base keymap selector"
+    }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         "Select a base keymap...".into()
@@ -130,35 +142,19 @@ impl PickerDelegate for BaseKeymapSelectorDelegate {
         cx: &mut Context<Picker<BaseKeymapSelectorDelegate>>,
     ) -> Task<()> {
         let background = cx.background_executor().clone();
-        let candidates = BaseKeymap::names()
-            .enumerate()
-            .map(|(id, name)| StringMatchCandidate::new(id, name))
-            .collect::<Vec<_>>();
+        let candidates = self.candidates.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let matches = if query.is_empty() {
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, candidate)| StringMatch {
-                        candidate_id: index,
-                        string: candidate.string,
-                        positions: Vec::new(),
-                        score: 0.0,
-                    })
-                    .collect()
-            } else {
-                match_strings(
-                    &candidates,
-                    &query,
-                    false,
-                    true,
-                    100,
-                    &Default::default(),
-                    background,
-                )
-                .await
-            };
+            let matches = match_strings(
+                candidates,
+                &query,
+                false,
+                true,
+                100,
+                Default::default(),
+                background,
+            )
+            .await;
 
             this.update(cx, |this, _| {
                 this.delegate.matches = matches;
@@ -203,7 +199,7 @@ impl PickerDelegate for BaseKeymapSelectorDelegate {
             .update(cx, |_, cx| {
                 cx.emit(DismissEvent);
             })
-            .log_err();
+            .ok();
     }
 
     fn render_match(

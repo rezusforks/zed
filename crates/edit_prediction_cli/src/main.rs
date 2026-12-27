@@ -342,6 +342,9 @@ struct ReadArgs {}
 struct FormatPromptArgs {
     #[clap(long, short('p'), default_value_t = PredictionProvider::default())]
     provider: PredictionProvider,
+    /// Token budget for related-file context in teacher-jumps prompts.
+    #[clap(long, default_value_t = format_prompt::TeacherJumpsPrompt::DEFAULT_RELATED_FILES_BUDGET)]
+    related_files_budget: usize,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -396,6 +399,8 @@ pub enum TeacherBackend {
     #[default]
     Sonnet45,
     Gpt52,
+    Gpt54,
+    Gpt55,
 }
 
 impl std::fmt::Display for TeacherBackend {
@@ -404,6 +409,8 @@ impl std::fmt::Display for TeacherBackend {
             TeacherBackend::Sonnet46 => write!(f, "sonnet46"),
             TeacherBackend::Sonnet45 => write!(f, "sonnet45"),
             TeacherBackend::Gpt52 => write!(f, "gpt52"),
+            TeacherBackend::Gpt54 => write!(f, "gpt54"),
+            TeacherBackend::Gpt55 => write!(f, "gpt55"),
         }
     }
 }
@@ -415,10 +422,12 @@ impl std::str::FromStr for TeacherBackend {
         match s.to_lowercase().as_str() {
             "sonnet45" | "sonnet" | "claude" => Ok(TeacherBackend::Sonnet45),
             "sonnet46" => Ok(TeacherBackend::Sonnet46),
-            "gpt52" | "gpt" | "openai" => Ok(TeacherBackend::Gpt52),
+            "gpt52" => Ok(TeacherBackend::Gpt52),
+            "gpt54" | "gpt" | "openai" => Ok(TeacherBackend::Gpt54),
+            "gpt55" => Ok(TeacherBackend::Gpt55),
             "v0114180editableregion" => Ok(TeacherBackend::Sonnet45),
             _ => anyhow::bail!(
-                "unknown teacher backend `{s}`. Valid options: sonnet45, sonnet46, gpt52"
+                "unknown teacher backend `{s}`. Valid options: sonnet45, sonnet46, gpt52, gpt54, gpt55"
             ),
         }
     }
@@ -430,20 +439,22 @@ impl TeacherBackend {
             TeacherBackend::Sonnet45 => "claude-sonnet-4-5",
             TeacherBackend::Sonnet46 => "claude-sonnet-4-6",
             TeacherBackend::Gpt52 => "gpt-5.2",
+            TeacherBackend::Gpt54 => "gpt-5.4",
+            TeacherBackend::Gpt55 => "gpt-5.5",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PredictionProvider {
-    Mercury,
+    ArchivedMercury,
     Zeta1,
     Zeta2(ZetaFormat),
     Baseten(ZetaFormat),
     Teacher(TeacherBackend, ZetaFormat),
-    TeacherMultiRegion(TeacherBackend),
+    TeacherJumps(TeacherBackend),
     TeacherNonBatching(TeacherBackend, ZetaFormat),
-    TeacherMultiRegionNonBatching(TeacherBackend),
+    TeacherJumpsNonBatching(TeacherBackend),
     Repair,
 }
 
@@ -456,21 +467,21 @@ impl Default for PredictionProvider {
 impl std::fmt::Display for PredictionProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PredictionProvider::Mercury => write!(f, "mercury"),
+            PredictionProvider::ArchivedMercury => write!(f, "mercury"),
             PredictionProvider::Zeta1 => write!(f, "zeta1"),
             PredictionProvider::Zeta2(format) => write!(f, "zeta2:{format}"),
             PredictionProvider::Baseten(format) => write!(f, "baseten:{format}"),
             PredictionProvider::Teacher(backend, format) => {
                 write!(f, "teacher:{backend}:{format:?}")
             }
-            PredictionProvider::TeacherMultiRegion(backend) => {
-                write!(f, "teacher-multi-region:{backend}")
+            PredictionProvider::TeacherJumps(backend) => {
+                write!(f, "teacher-jumps:{backend}")
             }
             PredictionProvider::TeacherNonBatching(backend, format) => {
                 write!(f, "teacher-non-batching:{backend}:{format:?}")
             }
-            PredictionProvider::TeacherMultiRegionNonBatching(backend) => {
-                write!(f, "teacher-multi-region-non-batching:{backend}")
+            PredictionProvider::TeacherJumpsNonBatching(backend) => {
+                write!(f, "teacher-jumps-non-batching:{backend}")
             }
             PredictionProvider::Repair => write!(f, "repair"),
         }
@@ -485,7 +496,6 @@ impl std::str::FromStr for PredictionProvider {
 
         let provider_lower = provider.to_lowercase();
         match provider_lower.as_str() {
-            "mercury" => Ok(PredictionProvider::Mercury),
             "zeta1" => Ok(PredictionProvider::Zeta1),
             "zeta2" => {
                 let format = arg.map(ZetaFormat::parse).transpose()?.unwrap_or_default();
@@ -499,19 +509,19 @@ impl std::str::FromStr for PredictionProvider {
                 let (backend, format) = parse_teacher_args(arg)?;
                 Ok(PredictionProvider::TeacherNonBatching(backend, format))
             }
-            "teacher-multi-region" | "teacher_multi_region" => {
+            "teacher-jumps" | "teacher_jumps" => {
                 let backend = arg
                     .map(|a| a.parse())
                     .transpose()?
                     .unwrap_or(TeacherBackend::default());
-                Ok(PredictionProvider::TeacherMultiRegion(backend))
+                Ok(PredictionProvider::TeacherJumps(backend))
             }
-            "teacher-multi-region-non-batching" | "teacher_multi_region_non_batching" => {
+            "teacher-jumps-non-batching" | "teacher_jumps_non_batching" => {
                 let backend = arg
                     .map(|a| a.parse())
                     .transpose()?
                     .unwrap_or(TeacherBackend::default());
-                Ok(PredictionProvider::TeacherMultiRegionNonBatching(backend))
+                Ok(PredictionProvider::TeacherJumpsNonBatching(backend))
             }
             "repair" => Ok(PredictionProvider::Repair),
             "baseten" => {
@@ -523,9 +533,9 @@ impl std::str::FromStr for PredictionProvider {
             }
             _ => {
                 anyhow::bail!(
-                    "unknown provider `{provider}`. Valid options: mercury, zeta1, zeta2, zeta2:<version>, teacher, teacher:<backend>, teacher-multi-region, teacher-multi-region:<backend>, teacher-non-batching, teacher-multi-region-non-batching, repair\n\
+                    "unknown provider `{provider}`. Valid options: zeta1, zeta2, zeta2:<version>, teacher, teacher:<backend>, teacher-jumps, teacher-jumps:<backend>, teacher-non-batching, teacher-jumps-non-batching, repair\n\
                  For zeta2, you can optionally specify a version like `zeta2:ordered` or `zeta2:V0113_Ordered`.\n\
-                 For teacher providers, you can specify a backend like `teacher:sonnet46`, `teacher-multi-region:sonnet46`, `teacher-multi-region-non-batching:sonnet46`, or `teacher:gpt52`.\n\
+                 For teacher providers, you can specify a backend like `teacher:sonnet46`, `teacher-jumps:sonnet46`, `teacher-jumps-non-batching:sonnet46`, or `teacher:gpt52`.\n\
                  Available zeta versions:\n{}",
                     ZetaFormat::options_as_string()
                 )
@@ -570,6 +580,9 @@ impl<'de> Deserialize<'de> for PredictionProvider {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
+        if s == "mercury" {
+            return Ok(Self::ArchivedMercury);
+        }
         s.parse().map_err(serde::de::Error::custom)
     }
 }
@@ -614,32 +627,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prediction_provider_multi_region_non_batched_round_trips_to_primary_spelling() {
-        let provider: PredictionProvider = "teacher-multi-region-non-batching:sonnet46"
-            .parse()
-            .unwrap();
-        assert_eq!(
-            provider,
-            PredictionProvider::TeacherMultiRegionNonBatching(TeacherBackend::Sonnet46)
-        );
-        assert_eq!(
-            provider.to_string(),
-            "teacher-multi-region-non-batching:sonnet46"
-        );
+    fn archived_mercury_predictions_round_trip_without_enabling_new_requests() -> anyhow::Result<()>
+    {
+        let json = r#""mercury""#;
+        let provider: PredictionProvider = serde_json::from_str(json)?;
+        assert_eq!(provider, PredictionProvider::ArchivedMercury);
+        assert_eq!(serde_json::to_string(&provider)?, json);
+        assert!("mercury".parse::<PredictionProvider>().is_err());
+        Ok(())
     }
 
     #[test]
-    fn prediction_provider_multi_region_non_batched_alias_round_trips_to_primary_spelling() {
-        let provider: PredictionProvider =
-            "teacher_multi_region_non_batching:gpt52".parse().unwrap();
+    fn prediction_provider_jumps_non_batched_round_trips_to_primary_spelling() {
+        let provider: PredictionProvider = "teacher-jumps-non-batching:sonnet46".parse().unwrap();
         assert_eq!(
             provider,
-            PredictionProvider::TeacherMultiRegionNonBatching(TeacherBackend::Gpt52)
+            PredictionProvider::TeacherJumpsNonBatching(TeacherBackend::Sonnet46)
         );
+        assert_eq!(provider.to_string(), "teacher-jumps-non-batching:sonnet46");
+    }
+
+    #[test]
+    fn prediction_provider_jumps_non_batched_alias_round_trips_to_primary_spelling() {
+        let provider: PredictionProvider = "teacher_jumps_non_batching:gpt52".parse().unwrap();
         assert_eq!(
-            provider.to_string(),
-            "teacher-multi-region-non-batching:gpt52"
+            provider,
+            PredictionProvider::TeacherJumpsNonBatching(TeacherBackend::Gpt52)
         );
+        assert_eq!(provider.to_string(), "teacher-jumps-non-batching:gpt52");
     }
 }
 
@@ -1245,10 +1260,8 @@ fn main() {
                 // For --markdown mode, create the output directory if it doesn't exist
                 if args.markdown {
                     let dir = output.as_ref().expect("--markdown requires -o");
-                    if !dir.exists() {
-                        std::fs::create_dir_all(dir)
-                            .expect("Failed to create markdown output directory");
-                    }
+                    std::fs::create_dir_all(dir)
+                        .expect("Failed to create markdown output directory");
                 }
 
                 // Set up JSONL output writer (not used in markdown mode)
@@ -1581,7 +1594,7 @@ fn main() {
                 panic!("Fatal error: {:?}", e);
             }
 
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(|cx| cx.quit());
         })
         .detach();
     });

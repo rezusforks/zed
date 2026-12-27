@@ -21,9 +21,9 @@ impl AiSettingItemStatus {
             Self::Starting => "Server is starting.",
             Self::Running => "Server is active.",
             Self::Error => "Server has an error.",
-            Self::AuthRequired => "Authentication required.",
-            Self::ClientSecretRequired => "Client secret required.",
-            Self::Authenticating => "Waiting for authorization…",
+            Self::AuthRequired => "Authentication Required.",
+            Self::ClientSecretRequired => "Client Secret Required.",
+            Self::Authenticating => "Waiting for Authorization…",
         }
     }
 
@@ -46,7 +46,7 @@ impl AiSettingItemStatus {
 pub enum AiSettingItemSource {
     Extension,
     Custom,
-    Registry,
+    AcpRegistry,
 }
 
 impl AiSettingItemSource {
@@ -54,14 +54,14 @@ impl AiSettingItemSource {
         match self {
             Self::Extension => IconName::ZedSrcExtension,
             Self::Custom => IconName::ZedSrcCustom,
-            Self::Registry => IconName::AcpRegistry,
+            Self::AcpRegistry => IconName::AcpRegistry,
         }
     }
 
     fn tooltip_text(&self, label: &str) -> String {
         match self {
             Self::Extension => format!("{label} was installed from an extension."),
-            Self::Registry => format!("{label} was installed from the ACP registry."),
+            Self::AcpRegistry => format!("{label} was installed from the ACP registry."),
             Self::Custom => format!("{label} was configured manually."),
         }
     }
@@ -198,6 +198,7 @@ impl RenderOnce for AiSettingItem {
         v_flex()
             .id(id)
             .min_w_0()
+            .py_2()
             .child(
                 h_flex()
                     .min_w_0()
@@ -371,7 +372,7 @@ impl Component for AiSettingItem {
                             "reg-agent",
                             "Devin Agent",
                             AiSettingItemStatus::Starting,
-                            AiSettingItemSource::Registry,
+                            AiSettingItemSource::AcpRegistry,
                         )
                         .icon(
                             Icon::new(IconName::ZedAssistant)
@@ -408,6 +409,6 @@ impl Component for AiSettingItem {
             ),
         ];
 
-        example_group(examples).vertical().into_any_element()
+        example_group(examples).into_any_element()
     }
 }
