@@ -14,6 +14,8 @@ If your repository includes a `.devcontainer/devcontainer.json` file, Zed can op
 - Docker or Podman must be installed and available in your `PATH`. If you use `podman`, you must set the `use_podman` setting in your Zed settings.json to true.
 - Your project must contain a `.devcontainer/devcontainer.json` directory/file.
 
+By default Zed builds dev container images with BuildKit when the `docker buildx` plugin is available. If your Docker-compatible engine lacks an integrated BuildKit (for example, Apple Container accessed through a Docker-API bridge), set `"dev_container_use_buildkit": false` in your settings.json to use the classic Docker builder instead.
+
 ## Using Dev Containers in Zed
 
 ### Automatic prompt
@@ -24,6 +26,12 @@ When you open a project that contains the `.devcontainer/devcontainer.json` dire
 2. Launch the container.
 3. Reopen the project connected to the container environment.
 
+### Worktree trust
+
+A dev container configuration can run commands on your machine (`initializeCommand`), mount host folders, and install Zed extensions.
+Zed starts a dev container only for a [trusted worktree](./worktree-trust.md).
+If the project is in Restricted Mode, Zed asks you to trust it first, and does not start the container if you choose "Stay in Restricted Mode".
+
 ### Manual open
 
 If you dismiss the prompt or want to reopen the project inside a container later, you can use Zed's command palette to run the "Project: Open Remote" command and select the option to open the project in a dev container.
@@ -33,7 +41,7 @@ Alternatively, you can reach for the Remote Projects modal (through the {#kb pro
 
 If you modify `.devcontainer/devcontainer.json`, Zed does not currently rebuild or reload the container automatically. After changing configuration:
 
-- Stop or kill the existing container manually (e.g., via `docker kill <container>`).
+- Remove the existing container manually (e.g., via `docker rm -f <container>`).
 - Reopen the project in the container.
 
 ## Working in a Dev Container

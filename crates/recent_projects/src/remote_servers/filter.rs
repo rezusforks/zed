@@ -25,7 +25,10 @@
 //! [`DefaultState::filtered_servers`] and renders by looking up each
 //! `server_index` / `project_index` against the unchanged source list.
 
-use std::sync::atomic::{self, AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{self, AtomicBool},
+};
 
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate};
 use gpui::BackgroundExecutor;
@@ -34,7 +37,7 @@ use super::RemoteEntry;
 
 #[derive(Debug)]
 pub(super) struct FilterData {
-    pub(super) candidates: Vec<StringMatchCandidate>,
+    pub(super) candidates: Arc<Vec<StringMatchCandidate>>,
     pub(super) meta: Vec<CandidateMeta>,
     pub(super) server_count: usize,
 }
@@ -104,7 +107,7 @@ impl FilterData {
             }
         }
         Self {
-            candidates,
+            candidates: Arc::new(candidates),
             meta,
             server_count: servers.len(),
         }
@@ -201,15 +204,15 @@ fn build_server_result(
     }
 }
 
+fn match_options() -> fuzzy_nucleo::StringMatchOptions {
+    fuzzy_nucleo::StringMatchOptions {
+        length_penalty: fuzzy_nucleo::LengthPenalty::Off,
+        ..Default::default()
+    }
+}
+
 pub(super) fn run_sync(data: &FilterData, query: &str) -> Vec<FilteredServer> {
-    let case = fuzzy_nucleo::Case::smart_if_uppercase_in(query);
-    let matches = fuzzy_nucleo::match_strings(
-        &data.candidates,
-        query,
-        case,
-        fuzzy_nucleo::LengthPenalty::Off,
-        data.candidates.len(),
-    );
+    let matches = fuzzy_nucleo::match_strings(&data.candidates, query, match_options());
     let mut results = build_filter_results(matches, data);
     results.sort_by(|a, b| b.score.total_cmp(&a.score));
     results
@@ -218,17 +221,16 @@ pub(super) fn run_sync(data: &FilterData, query: &str) -> Vec<FilteredServer> {
 pub(super) async fn run_async(
     data: &FilterData,
     query: &str,
-    cancel: &AtomicBool,
+    cancel: Arc<AtomicBool>,
     executor: BackgroundExecutor,
 ) -> Option<Vec<FilteredServer>> {
-    let case = fuzzy_nucleo::Case::smart_if_uppercase_in(query);
     let matches = fuzzy_nucleo::match_strings_async(
-        &data.candidates,
+        data.candidates.clone(),
         query,
-        case,
-        fuzzy_nucleo::LengthPenalty::Off,
-        data.candidates.len(),
-        cancel,
+        fuzzy_nucleo::StringMatchOptions {
+            cancel_flag: Some(cancel.clone()),
+            ..match_options()
+        },
         executor,
     )
     .await;
@@ -245,9 +247,8 @@ mod tests {
     use super::*;
     use crate::remote_connections::{Connection, SshConnection};
     use crate::remote_servers::{ProjectEntry, ServerIndex, SshServerIndex};
-    use gpui::{App, ScrollHandle};
     use settings::RemoteProject;
-    use ui::{NavigableEntry, SharedString};
+    use ui::SharedString;
 
     struct MockServer {
         host: &'static str,
@@ -275,13 +276,12 @@ mod tests {
         }
     }
 
-    fn build_entries(cx: &App, handle: &ScrollHandle, servers: &[MockServer]) -> Vec<RemoteEntry> {
+    fn build_entries(servers: &[MockServer]) -> Vec<RemoteEntry> {
         servers
             .iter()
             .map(|server| {
                 if server.project_paths.is_empty() {
                     RemoteEntry::SshConfig {
-                        open_folder: NavigableEntry::new(handle, cx),
                         host: SharedString::from(server.host),
                     }
                 } else {
@@ -289,7 +289,6 @@ mod tests {
                         .project_paths
                         .iter()
                         .map(|path| ProjectEntry {
-                            navigation: NavigableEntry::new(handle, cx),
                             project: RemoteProject {
                                 paths: vec![(*path).to_string()],
                             },
@@ -308,9 +307,7 @@ mod tests {
                         ..Default::default()
                     });
                     RemoteEntry::Project {
-                        open_folder: NavigableEntry::new(handle, cx),
                         projects,
-                        configure: NavigableEntry::new(handle, cx),
                         connection,
                         index: ServerIndex::Ssh(SshServerIndex(0)),
                     }
@@ -320,200 +317,175 @@ mod tests {
     }
 
     fn with_filter_data<R>(
-        cx: &App,
         servers: &[MockServer],
         f: impl FnOnce(&[MockServer], &FilterData) -> R,
     ) -> R {
-        let handle = ScrollHandle::new();
-        let entries = build_entries(cx, &handle, servers);
+        let entries = build_entries(servers);
         let data = FilterData::build(&entries);
         f(servers, &data)
     }
 
-    #[gpui::test]
-    async fn test_filter_host_only(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("myhost", &[])], |_, data| {
-                let results = run_sync(data, "myh");
+    #[test]
+    fn test_filter_host_only() {
+        with_filter_data(&[mock("myhost", &[])], |_, data| {
+            let results = run_sync(data, "myh");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].server_index, 0);
+            assert!(!results[0].host_positions.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_filter_no_match() {
+        with_filter_data(&[mock("myhost", &["/home/project"])], |_, data| {
+            let results = run_sync(data, "zzz");
+            assert!(results.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_filter_project_path_match() {
+        with_filter_data(&[mock("myhost", &["/home/user/project"])], |_, data| {
+            let results = run_sync(data, "project");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].project_matches.len(), 1);
+            assert_eq!(results[0].project_matches[0].project_index, 0);
+        });
+    }
+
+    #[test]
+    fn test_filter_host_match_includes_all_projects() {
+        with_filter_data(&[mock("myhost", &["/path/a", "/path/b"])], |_, data| {
+            let results = run_sync(data, "myhost");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].project_matches.len(), 2);
+        });
+    }
+
+    #[test]
+    fn test_filter_excludes_non_matching_servers() {
+        with_filter_data(
+            &[mock("alpha", &["/path/a"]), mock("beta", &["/path/b"])],
+            |_, data| {
+                let results = run_sync(data, "alpha");
                 assert_eq!(results.len(), 1);
                 assert_eq!(results[0].server_index, 0);
-                assert!(!results[0].host_positions.is_empty());
-            });
-        });
+            },
+        );
     }
 
-    #[gpui::test]
-    async fn test_filter_no_match(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("myhost", &["/home/project"])], |_, data| {
-                let results = run_sync(data, "zzz");
-                assert!(results.is_empty());
-            });
-        });
-    }
+    #[test]
+    fn test_position_mapping_splits_host_and_path() {
+        with_filter_data(&[mock("dev", &["/src/app"])], |servers, data| {
+            let results = run_sync(data, "dev app");
 
-    #[gpui::test]
-    async fn test_filter_project_path_match(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("myhost", &["/home/user/project"])], |_, data| {
-                let results = run_sync(data, "project");
-                assert_eq!(results.len(), 1);
-                assert_eq!(results[0].project_matches.len(), 1);
-                assert_eq!(results[0].project_matches[0].project_index, 0);
-            });
-        });
-    }
+            assert_eq!(results.len(), 1);
+            let result = &results[0];
+            let host = servers[result.server_index].host;
+            let path = servers[result.server_index].project_paths[0];
 
-    #[gpui::test]
-    async fn test_filter_host_match_includes_all_projects(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("myhost", &["/path/a", "/path/b"])], |_, data| {
-                let results = run_sync(data, "myhost");
-                assert_eq!(results.len(), 1);
-                assert_eq!(results[0].project_matches.len(), 2);
-            });
-        });
-    }
+            assert!(
+                result.host_positions.iter().all(|&p| p < host.len()),
+                "host positions {:?} must be within host {:?} (len {})",
+                result.host_positions,
+                host,
+                host.len(),
+            );
 
-    #[gpui::test]
-    async fn test_filter_excludes_non_matching_servers(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(
-                cx,
-                &[mock("alpha", &["/path/a"]), mock("beta", &["/path/b"])],
-                |_, data| {
-                    let results = run_sync(data, "alpha");
-                    assert_eq!(results.len(), 1);
-                    assert_eq!(results[0].server_index, 0);
-                },
+            assert_eq!(result.project_matches.len(), 1);
+            let proj = &result.project_matches[0];
+            assert_eq!(proj.project_index, 0);
+            assert!(
+                proj.path_positions.iter().all(|&p| p < path.len()),
+                "path positions {:?} must be within path {:?} (len {})",
+                proj.path_positions,
+                path,
+                path.len(),
+            );
+
+            assert!(
+                !result.host_positions.is_empty(),
+                "query 'dev' should match host 'dev'"
+            );
+            assert!(
+                !proj.path_positions.is_empty(),
+                "query 'app' should match path '/src/app'"
             );
         });
     }
 
-    #[gpui::test]
-    async fn test_position_mapping_splits_host_and_path(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("dev", &["/src/app"])], |servers, data| {
-                let results = run_sync(data, "dev app");
-
-                assert_eq!(results.len(), 1);
-                let result = &results[0];
-                let host = servers[result.server_index].host;
-                let path = servers[result.server_index].project_paths[0];
-
-                assert!(
-                    result.host_positions.iter().all(|&p| p < host.len()),
-                    "host positions {:?} must be within host {:?} (len {})",
-                    result.host_positions,
-                    host,
-                    host.len(),
-                );
-
-                assert_eq!(result.project_matches.len(), 1);
-                let proj = &result.project_matches[0];
-                assert_eq!(proj.project_index, 0);
-                assert!(
-                    proj.path_positions.iter().all(|&p| p < path.len()),
-                    "path positions {:?} must be within path {:?} (len {})",
-                    proj.path_positions,
-                    path,
-                    path.len(),
-                );
-
-                assert!(
-                    !result.host_positions.is_empty(),
-                    "query 'dev' should match host 'dev'"
-                );
-                assert!(
-                    !proj.path_positions.is_empty(),
-                    "query 'app' should match path '/src/app'"
-                );
-            });
+    #[test]
+    fn test_position_mapping_host_only_server() {
+        with_filter_data(&[mock("myhost", &[])], |servers, data| {
+            let results = run_sync(data, "myh");
+            assert_eq!(results.len(), 1);
+            let host = servers[0].host;
+            assert!(
+                results[0].host_positions.iter().all(|&p| p < host.len()),
+                "host positions {:?} out of bounds for {:?}",
+                results[0].host_positions,
+                host,
+            );
+            assert!(results[0].project_matches.is_empty());
         });
     }
 
-    #[gpui::test]
-    async fn test_position_mapping_host_only_server(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("myhost", &[])], |servers, data| {
-                let results = run_sync(data, "myh");
-                assert_eq!(results.len(), 1);
-                let host = servers[0].host;
-                assert!(
-                    results[0].host_positions.iter().all(|&p| p < host.len()),
-                    "host positions {:?} out of bounds for {:?}",
-                    results[0].host_positions,
-                    host,
-                );
-                assert!(results[0].project_matches.is_empty());
-            });
+    #[test]
+    fn test_unicode_host_and_path_positions() {
+        with_filter_data(&[mock("señor", &["/código/app"])], |servers, data| {
+            let results = run_sync(data, "señ app");
+            assert_eq!(results.len(), 1);
+            let result = &results[0];
+            let host = servers[0].host;
+            let path = servers[0].project_paths[0];
+
+            assert!(
+                result
+                    .host_positions
+                    .iter()
+                    .all(|&p| p < host.len() && host.is_char_boundary(p)),
+                "host positions {:?} must be valid char boundaries in {:?}",
+                result.host_positions,
+                host,
+            );
+
+            assert_eq!(result.project_matches.len(), 1);
+            let proj = &result.project_matches[0];
+            assert!(
+                proj.path_positions
+                    .iter()
+                    .all(|&p| p < path.len() && path.is_char_boundary(p)),
+                "path positions {:?} must be valid char boundaries in {:?}",
+                proj.path_positions,
+                path,
+            );
         });
     }
 
-    #[gpui::test]
-    async fn test_unicode_host_and_path_positions(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("señor", &["/código/app"])], |servers, data| {
-                let results = run_sync(data, "señ app");
-                assert_eq!(results.len(), 1);
-                let result = &results[0];
-                let host = servers[0].host;
-                let path = servers[0].project_paths[0];
+    #[test]
+    fn test_filter_data_build_from_real_entries() {
+        with_filter_data(&[mock("alpha", &[]), mock("beta", &[])], |_, data| {
+            assert_eq!(data.server_count, 2);
+            assert_eq!(data.candidates.len(), 2);
+            assert_eq!(data.candidates[0].string, "alpha");
+            assert_eq!(data.candidates[1].string, "beta");
 
-                assert!(
-                    result
-                        .host_positions
-                        .iter()
-                        .all(|&p| p < host.len() && host.is_char_boundary(p)),
-                    "host positions {:?} must be valid char boundaries in {:?}",
-                    result.host_positions,
-                    host,
-                );
+            let results = run_sync(data, "alp");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].server_index, 0);
+            assert!(!results[0].host_positions.is_empty());
 
-                assert_eq!(result.project_matches.len(), 1);
-                let proj = &result.project_matches[0];
-                assert!(
-                    proj.path_positions
-                        .iter()
-                        .all(|&p| p < path.len() && path.is_char_boundary(p)),
-                    "path positions {:?} must be valid char boundaries in {:?}",
-                    proj.path_positions,
-                    path,
-                );
-            });
-        });
-    }
-
-    #[gpui::test]
-    async fn test_filter_data_build_from_real_entries(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("alpha", &[]), mock("beta", &[])], |_, data| {
-                assert_eq!(data.server_count, 2);
-                assert_eq!(data.candidates.len(), 2);
-                assert_eq!(data.candidates[0].string, "alpha");
-                assert_eq!(data.candidates[1].string, "beta");
-
-                let results = run_sync(data, "alp");
-                assert_eq!(results.len(), 1);
-                assert_eq!(results[0].server_index, 0);
-                assert!(!results[0].host_positions.is_empty());
-
-                let empty = run_sync(data, "zzz");
-                assert!(empty.is_empty());
-            });
+            let empty = run_sync(data, "zzz");
+            assert!(empty.is_empty());
         });
     }
 
     #[gpui::test]
     async fn test_run_async_returns_none_when_cancelled(cx: &mut gpui::TestAppContext) {
-        let data = cx.update(|cx| {
-            let handle = ScrollHandle::new();
-            let entries = build_entries(cx, &handle, &[mock("alpha", &[])]);
-            FilterData::build(&entries)
-        });
+        let data = FilterData::build(&build_entries(&[mock("alpha", &[])]));
         let cancel = AtomicBool::new(true);
         let executor = cx.background_executor.clone();
-        let result = run_async(&data, "alpha", &cancel, executor).await;
+        let result = run_async(&data, "alpha", Arc::new(cancel), executor).await;
         assert!(
             result.is_none(),
             "cancel set before run should short-circuit"
@@ -522,14 +494,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_run_async_returns_results_when_not_cancelled(cx: &mut gpui::TestAppContext) {
-        let data = cx.update(|cx| {
-            let handle = ScrollHandle::new();
-            let entries = build_entries(cx, &handle, &[mock("alpha", &["/home/project"])]);
-            FilterData::build(&entries)
-        });
+        let data = FilterData::build(&build_entries(&[mock("alpha", &["/home/project"])]));
         let cancel = AtomicBool::new(false);
         let executor = cx.background_executor.clone();
-        let results = run_async(&data, "alpha", &cancel, executor)
+        let results = run_async(&data, "alpha", Arc::new(cancel), executor)
             .await
             .expect("uncancelled run should return results");
         assert_eq!(results.len(), 1);
@@ -537,70 +505,66 @@ mod tests {
         assert!(!results[0].host_positions.is_empty());
     }
 
-    #[gpui::test]
-    async fn test_filter_matches_nickname_and_host(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let servers = [mock_with_nickname("10.0.0.5", "prod", &["/srv/app"])];
-            with_filter_data(cx, &servers, |servers, data| {
-                let nickname = servers[0].nickname.expect("server has a nickname");
+    #[test]
+    fn test_filter_matches_nickname_and_host() {
+        let servers = [mock_with_nickname("10.0.0.5", "prod", &["/srv/app"])];
+        with_filter_data(&servers, |servers, data| {
+            let nickname = servers[0].nickname.expect("server has a nickname");
 
-                let by_nickname = run_sync(data, "prod");
-                assert_eq!(by_nickname.len(), 1, "nickname should match");
-                assert!(
-                    !by_nickname[0].host_positions.is_empty(),
-                    "matching the nickname should highlight it"
-                );
-                assert!(
-                    by_nickname[0]
-                        .host_positions
-                        .iter()
-                        .all(|&p| p < nickname.len()),
-                    "host positions {:?} must stay within the displayed nickname {:?}",
-                    by_nickname[0].host_positions,
-                    nickname,
-                );
+            let by_nickname = run_sync(data, "prod");
+            assert_eq!(by_nickname.len(), 1, "nickname should match");
+            assert!(
+                !by_nickname[0].host_positions.is_empty(),
+                "matching the nickname should highlight it"
+            );
+            assert!(
+                by_nickname[0]
+                    .host_positions
+                    .iter()
+                    .all(|&p| p < nickname.len()),
+                "host positions {:?} must stay within the displayed nickname {:?}",
+                by_nickname[0].host_positions,
+                nickname,
+            );
 
-                let by_host = run_sync(data, "10.0");
-                assert_eq!(by_host.len(), 1, "real host should remain searchable");
-                assert!(
-                    by_host[0].host_positions.is_empty(),
-                    "alias-only matches are searchable but not highlighted, got {:?}",
-                    by_host[0].host_positions,
-                );
-            });
+            let by_host = run_sync(data, "10.0");
+            assert_eq!(by_host.len(), 1, "real host should remain searchable");
+            assert!(
+                by_host[0].host_positions.is_empty(),
+                "alias-only matches are searchable but not highlighted, got {:?}",
+                by_host[0].host_positions,
+            );
         });
     }
 
-    #[gpui::test]
-    async fn test_projects_ordered_by_match_score(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            with_filter_data(cx, &[mock("srv", &["/a", "/b"])], |_, data| {
-                // candidate 0 -> project 0, candidate 1 -> project 1; feed them
-                // in descending-score order as `match_strings` would, then check
-                // the regrouping keeps the higher-scored project first.
-                let matches = vec![
-                    StringMatch {
-                        candidate_id: 1,
-                        score: 0.9,
-                        positions: Vec::new(),
-                        string: SharedString::default(),
-                    },
-                    StringMatch {
-                        candidate_id: 0,
-                        score: 0.5,
-                        positions: Vec::new(),
-                        string: SharedString::default(),
-                    },
-                ];
-                let results = build_filter_results(matches, data);
-                assert_eq!(results.len(), 1);
-                let project_indices: Vec<_> = results[0]
-                    .project_matches
-                    .iter()
-                    .map(|p| p.project_index)
-                    .collect();
-                assert_eq!(project_indices, vec![1, 0]);
-            });
+    #[test]
+    fn test_projects_ordered_by_match_score() {
+        with_filter_data(&[mock("srv", &["/a", "/b"])], |_, data| {
+            // candidate 0 -> project 0, candidate 1 -> project 1; feed them
+            // in descending-score order as `match_strings` would, then check
+            // the regrouping keeps the higher-scored project first.
+            let matches = vec![
+                StringMatch {
+                    candidate_id: 1,
+                    score: 0.9,
+                    positions: Vec::new(),
+                    string: SharedString::default(),
+                },
+                StringMatch {
+                    candidate_id: 0,
+                    score: 0.5,
+                    positions: Vec::new(),
+                    string: SharedString::default(),
+                },
+            ];
+            let results = build_filter_results(matches, data);
+            assert_eq!(results.len(), 1);
+            let project_indices: Vec<_> = results[0]
+                .project_matches
+                .iter()
+                .map(|p| p.project_index)
+                .collect();
+            assert_eq!(project_indices, vec![1, 0]);
         });
     }
 }

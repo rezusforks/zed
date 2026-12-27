@@ -103,7 +103,7 @@ impl AttachModal {
                 window,
                 cx,
             )
-            .modal(modal)
+            .when(!modal, |picker| picker.embedded())
         });
         Self {
             _subscription: cx.subscribe(&picker, |_, _, _, cx| {
@@ -119,7 +119,6 @@ impl Render for AttachModal {
         v_flex()
             .key_context("AttachModal")
             .track_focus(&self.focus_handle(cx))
-            .w(rems(34.))
             .child(self.picker.clone())
     }
 }
@@ -136,6 +135,10 @@ impl ModalView for AttachModal {}
 
 impl PickerDelegate for AttachModalDelegate {
     type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "attach modal"
+    }
 
     fn match_count(&self) -> usize {
         self.matches.len()
@@ -172,28 +175,29 @@ impl PickerDelegate for AttachModalDelegate {
                 return;
             };
 
-            let matches = fuzzy::match_strings(
-                &processes
-                    .iter()
-                    .enumerate()
-                    .map(|(id, candidate)| {
-                        StringMatchCandidate::new(
-                            id,
-                            format!(
-                                "{} {} {}",
-                                candidate.command.join(" "),
-                                candidate.pid,
-                                candidate.name
-                            )
-                            .as_str(),
+            let candidates = processes
+                .iter()
+                .enumerate()
+                .map(|(id, candidate)| {
+                    StringMatchCandidate::new(
+                        id,
+                        format!(
+                            "{} {} {}",
+                            candidate.command.join(" "),
+                            candidate.pid,
+                            candidate.name
                         )
-                    })
-                    .collect::<Vec<_>>(),
+                        .as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let matches = fuzzy::match_strings(
+                Arc::new(candidates),
                 &query,
                 true,
                 true,
                 100,
-                &Default::default(),
+                Default::default(),
                 cx.background_executor().clone(),
             )
             .await;

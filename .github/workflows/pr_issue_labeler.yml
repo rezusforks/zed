@@ -2,7 +2,6 @@
 #  - 'community champion' for community champions
 #  - 'bot' for bot accounts
 #  - 'staff' for staff team members
-#  - 'guild' for guild members
 #  - 'first contribution' for first-time external contributors
 # Labels issues by author:
 #  - 'community champion' for community champions
@@ -12,6 +11,9 @@ name: PR Issue Labeler
 on:
   issues:
     types: [opened]
+  # zizmor: ignore[dangerous-triggers]
+  # Fork PRs must be labeled, but this workflow only passes GitHub-provided event
+  # metadata to a pinned action; it never checks out or executes PR code.
   pull_request_target:
     types: [opened]
 
@@ -30,6 +32,10 @@ jobs:
           app-id: ${{ secrets.ZED_COMMUNITY_BOT_APP_ID }}
           private-key: ${{ secrets.ZED_COMMUNITY_BOT_PRIVATE_KEY }}
           owner: zed-industries
+          repositories: zed
+          permission-issues: write
+          permission-members: read
+          permission-pull-requests: write
 
       - id: apply-authorship-label
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
@@ -40,114 +46,55 @@ jobs:
             const STAFF_LABEL = 'staff';
             const STAFF_TEAM_SLUG = 'staff';
             const FIRST_CONTRIBUTION_LABEL = 'first contribution';
-            const GUILD_LABEL = 'guild';
-            const GUILD_MEMBERS = [
-              '11happy',
-              'AidanV',
-              'alanpjohn',
-              'AmaanBilwar',
-              'arjunkomath',
-              'austincummings',
-              'ayushk-1801',
-              'criticic',
-              'dongdong867',
-              'emamulandalib',
-              'eureka928',
-              'feitreim',
-              'iam-liam',
-              'iksuddle',
-              'ishaksebsib',
-              'lingyaochu',
-              'loadingalias',
-              'marcocondrache',
-              'mchisolm0',
-              'MostlyKIGuess',
-              'nairadithya',
-              'nihalxkumar',
-              'notJoon',
-              'OmChillure',
-              'Palanikannan1437',
-              'polyesterswing',
-              'prayanshchh',
-              'razeghi71',
-              'sarmadgulzar',
-              'seanstrom',
-              'Shivansh-25',
-              'SkandaBhat',
-              'th0jensen',
-              'tommyming',
-              'transitoryangel',
-              'TwistingTwists',
-              'virajbhartiya',
-              'YEDASAVG',
-              'Ziqi-Yang',
-            ];
             const COMMUNITY_CHAMPION_LABEL = 'community champion';
             const COMMUNITY_CHAMPIONS = [
-              '0x2CA',
-              '5brian',
               '5herlocked',
-              'abdelq',
               'afgomez',
-              'AidanV',
-              'akbxr',
+              'albab-hasan',
+              'alternatert',
               'AlvaroParker',
               'amtoaer',
-              'artemevsevev',
-              'bajrangCoder',
-              'bcomnes',
-              'Be-ing',
-              'blopker',
-              'bnjjj',
-              'bobbymannino',
-              'CharlesChen0823',
-              'chbk',
-              'davewa',
-              'davidbarsky',
-              'ddoemonn',
-              'djsauble',
+              'antont',
+              'chenwuji2000-cyber',
+              'davidalecrim1',
+              'dongdong867',
               'errmayank',
-              'fantacell',
-              'fdncred',
-              'findrakecil',
-              'FloppyDisco',
-              'gko',
-              'huacnlee',
-              'imumesh18',
+              'feeiyu',
+              'feitreim',
+              'gautambytes',
+              'gb-jos',
+              'HalavicH',
+              'hferreiro',
+              'hron',
+              'huliiiiii',
+              'ibrahimkhan12',
               'injust',
-              'jacobtread',
               'jansol',
-              'jeffreyguenther',
-              'jenslys',
               'jongretar',
-              'lemorage',
+              'KyleBarton',
+              'lgeiger',
               'lingyaochu',
-              'lnay',
               'marcocondrache',
-              'marius851000',
               'mikebronner',
-              'ognevny',
-              'PKief',
-              'playdohface',
+              'mtvare6',
+              'oliverbarnes',
+              'phisch',
+              'porada',
+              'prertik',
+              'ptweezy',
               'RemcoSmitsDev',
               'rgbkrk',
-              'romaninsh',
-              'rxptr',
-              'Simek',
+              'saketh11111',
               'someone13574',
-              'sourcefrog',
               'suxiaoshao',
-              'Takk8IS',
-              'tartarughina',
-              'thedadams',
+              'terror',
               'tidely',
               'timvermeulen',
-              'valentinegb',
+              'tnayuki',
               'versecafe',
               'vitallium',
-              'WhySoBad',
-              'ya7010',
-              'Zertsov',
+              'vlaaaaaaad',
+              'yugveer06',
             ];
 
             const pr = context.payload.pull_request;
@@ -160,11 +107,11 @@ jobs:
               return members.some((member) => member.toLowerCase() === authorLower);
             };
 
-            const isStaffMember = async (author) => {
+            const isTeamMember = async (teamSlug, author) => {
               try {
                 const response = await github.rest.teams.getMembershipForUserInOrg({
                   org: 'zed-industries',
-                  team_slug: STAFF_TEAM_SLUG,
+                  team_slug: teamSlug,
                   username: author
                 });
                 return response.data.state === 'active';
@@ -175,6 +122,8 @@ jobs:
                 return false;
               }
             };
+
+            const isStaffMember = (author) => isTeamMember(STAFF_TEAM_SLUG, author);
 
             const getIssueLabels = () => {
               if (listIncludesAuthor(COMMUNITY_CHAMPIONS, author)) {
@@ -199,10 +148,6 @@ jobs:
 
               if (listIncludesAuthor(COMMUNITY_CHAMPIONS, author)) {
                 labelsToAdd.push(COMMUNITY_CHAMPION_LABEL);
-              }
-
-              if (listIncludesAuthor(GUILD_MEMBERS, author)) {
-                labelsToAdd.push(GUILD_LABEL);
               }
 
               // We use inverted logic here due to a suspected GitHub bug where first-time contributors
